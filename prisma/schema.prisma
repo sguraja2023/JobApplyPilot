@@ -1,0 +1,180 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+enum JobStatus {
+  IMPORTED
+  JD_EXTRACTED
+  JD_EXTRACTION_FAILED
+  DOCUMENTS_GENERATED
+  DOCUMENT_GENERATION_FAILED
+  APPLICATION_STARTED
+  WAITING_FOR_MANUAL_INPUT
+  WAITING_AT_FINAL_SUBMIT_PAGE
+  SUBMITTED_MANUALLY
+  FAILED
+  SKIPPED
+}
+
+enum DocumentType {
+  RESUME
+  COVER_LETTER
+  TAILORING_ANALYSIS
+}
+
+enum ApplicationStatus {
+  CREATED
+  RUNNING
+  PAUSED
+  WAITING_FOR_MANUAL_INPUT
+  WAITING_AT_FINAL_SUBMIT_PAGE
+  COMPLETED_MANUALLY
+  FAILED
+  SKIPPED
+}
+
+enum Confidence {
+  HIGH
+  MEDIUM
+  LOW
+  SENSITIVE
+}
+
+enum AuditLevel {
+  INFO
+  WARN
+  ERROR
+}
+
+model Job {
+  id                  String              @id @default(cuid())
+  companyName         String
+  yearsRequired       String?
+  targetRole          String?
+  jobUrl              String              @unique
+  detectedATSPlatform String?
+  status              JobStatus           @default(IMPORTED)
+  createdAt           DateTime            @default(now())
+  updatedAt           DateTime            @updatedAt
+  jobDescription      JobDescription?
+  generatedDocuments  GeneratedDocument[]
+  applicationRuns     ApplicationRun[]
+  formQuestions       FormQuestion[]
+  auditLogs           AuditLog[]
+}
+
+model JobDescription {
+  id                   String   @id @default(cuid())
+  jobId                String   @unique
+  title                String?
+  company              String?
+  location             String?
+  workMode             String?
+  responsibilitiesJson String?
+  requiredSkillsJson   String?
+  preferredSkillsJson  String?
+  yearsExperience      String?
+  rawText              String
+  structuredJson       String
+  sourceUrl            String
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+  job                  Job      @relation(fields: [jobId], references: [id], onDelete: Cascade)
+}
+
+model GeneratedDocument {
+  id             String       @id @default(cuid())
+  jobId          String
+  type           DocumentType
+  format         String
+  filePath       String
+  compileStatus  String?
+  compileLogPath String?
+  analysisPath   String?
+  createdAt      DateTime     @default(now())
+  job            Job          @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  @@index([jobId, type])
+}
+
+model ApplicationRun {
+  id               String            @id @default(cuid())
+  jobId            String
+  platform         String
+  status           ApplicationStatus @default(CREATED)
+  dryRun           Boolean           @default(true)
+  startedAt        DateTime          @default(now())
+  completedAt      DateTime?
+  finalUrl         String?
+  screenshotPath   String?
+  manualReviewJson String?
+  logJson          String?
+  job              Job               @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  formQuestions    FormQuestion[]
+  formAnswers      FormAnswer[]
+  auditLogs        AuditLog[]
+
+  @@index([jobId, status])
+}
+
+model FormQuestion {
+  id               String          @id @default(cuid())
+  jobId            String
+  applicationRunId String?
+  label            String
+  controlType      String
+  optionsJson      String?
+  isSensitive      Boolean         @default(false)
+  confidence       Confidence      @default(LOW)
+  sourceSelector   String?
+  createdAt        DateTime        @default(now())
+  job              Job             @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  applicationRun   ApplicationRun? @relation(fields: [applicationRunId], references: [id], onDelete: SetNull)
+  answers          FormAnswer[]
+}
+
+model FormAnswer {
+  id               String          @id @default(cuid())
+  applicationRunId String
+  questionId       String?
+  answer           String
+  confidence       Confidence
+  source           String
+  wasAutoFilled    Boolean         @default(false)
+  requiresReview   Boolean         @default(true)
+  createdAt        DateTime        @default(now())
+  applicationRun   ApplicationRun  @relation(fields: [applicationRunId], references: [id], onDelete: Cascade)
+  question         FormQuestion?   @relation(fields: [questionId], references: [id], onDelete: SetNull)
+}
+
+model CredentialReference {
+  id                     String   @id @default(cuid())
+  domain                 String
+  username               String
+  encryptedPayload       String?
+  allowedAccountCreation Boolean  @default(false)
+  createdAt              DateTime @default(now())
+  updatedAt              DateTime @updatedAt
+
+  @@unique([domain, username])
+}
+
+model AuditLog {
+  id               String          @id @default(cuid())
+  jobId            String?
+  applicationRunId String?
+  action           String
+  level            AuditLevel      @default(INFO)
+  detailsJson      String?
+  createdAt        DateTime        @default(now())
+  job              Job?            @relation(fields: [jobId], references: [id], onDelete: SetNull)
+  applicationRun   ApplicationRun? @relation(fields: [applicationRunId], references: [id], onDelete: SetNull)
+
+  @@index([jobId, createdAt])
+  @@index([applicationRunId, createdAt])
+}

@@ -1,0 +1,7 @@
+{
+  "jdExtractionModel": "gpt-5.4-mini",
+  "formQuestionMappingModel": "gpt-5.4-mini",
+  "resumeTailoringModel": "gpt-5.5",
+  "coverLetterModel": "gpt-5.5",
+  "fallbackModel": "gpt-5.4-mini"
+}
