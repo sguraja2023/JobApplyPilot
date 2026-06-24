@@ -42,6 +42,23 @@ async function safeSelect(page: Page, selector: string, value: string, dryRun: b
   return true;
 }
 
+function siteAccessBlockReviewItem(bodyText: string) {
+  if (
+    /\b(security verification|verifies you are not a bot|verify you are not a bot|checking your browser|cloudflare|ray id|malicious bots|access denied|ddos protection|enable cookies)\b/i.test(
+      bodyText
+    )
+  ) {
+    return "Site security verification is blocking automation. Complete the verification manually in the browser, then resume.";
+  }
+
+  return undefined;
+}
+
+async function detectSiteAccessBlock(page: Page) {
+  const bodyText = await page.locator("body").innerText({ timeout: 5_000 }).catch(() => "");
+  return siteAccessBlockReviewItem(bodyText);
+}
+
 function isApplicationFormControl(control: DetectedControl) {
   const combined = `${control.label} ${control.selector} ${control.inputType ?? ""}`;
 
@@ -59,22 +76,146 @@ function isApplicationFormControl(control: DetectedControl) {
 }
 
 async function clickIntermediateAdvance(page: Page, dryRun: boolean) {
-  const button = page.getByRole("button", { name: /^(continue|next)$/i }).first();
-  const count = await button.count().catch(() => 0);
+  const candidates = await page.evaluate(() => {
+    function clean(value: string | null | undefined) {
+      return (value ?? "").replace(/\s+/g, " ").trim();
+    }
 
-  if (count === 0) {
-    return { clicked: false, reason: "not-found" };
+    function visible(element: Element) {
+      const htmlElement = element as HTMLElement;
+      const rect = htmlElement.getBoundingClientRect();
+      const style = window.getComputedStyle(htmlElement);
+      return (
+        !htmlElement.hidden &&
+        !htmlElement.closest("[hidden], [inert], [aria-hidden='true']") &&
+        rect.width > 0 &&
+        rect.height > 0 &&
+        style.display !== "none" &&
+        style.visibility !== "hidden"
+      );
+    }
+
+    function disabled(element: Element) {
+      const htmlElement = element as HTMLButtonElement | HTMLInputElement;
+      return (
+        ("disabled" in htmlElement && Boolean(htmlElement.disabled)) ||
+        element.getAttribute("aria-disabled") === "true" ||
+        element.classList.contains("disabled")
+      );
+    }
+
+    return Array.from(document.querySelectorAll("button, input[type='submit'], input[type='button'], [role='button']"))
+      .filter(visible)
+      .map((element) => ({
+        label: clean(element.textContent || element.getAttribute("value") || element.getAttribute("aria-label")),
+        disabled: disabled(element)
+      }))
+      .filter((element) => /^(continue|next)$/i.test(element.label));
+  });
+
+  if (candidates.length === 0) {
+    return { clicked: false, reason: "not-found", candidates };
   }
 
   if (dryRun) {
-    return { clicked: false, reason: "dry-run" };
+    return { clicked: false, reason: "dry-run", candidates };
   }
 
-  await button.click({ timeout: 15_000 });
+  const ready = await page
+    .waitForFunction(
+      () => {
+        function clean(value: string | null | undefined) {
+          return (value ?? "").replace(/\s+/g, " ").trim();
+        }
+
+        function visible(element: Element) {
+          const htmlElement = element as HTMLElement;
+          const rect = htmlElement.getBoundingClientRect();
+          const style = window.getComputedStyle(htmlElement);
+          return (
+            !htmlElement.hidden &&
+            !htmlElement.closest("[hidden], [inert], [aria-hidden='true']") &&
+            rect.width > 0 &&
+            rect.height > 0 &&
+            style.display !== "none" &&
+            style.visibility !== "hidden"
+          );
+        }
+
+        function disabled(element: Element) {
+          const htmlElement = element as HTMLButtonElement | HTMLInputElement;
+          return (
+            ("disabled" in htmlElement && Boolean(htmlElement.disabled)) ||
+            element.getAttribute("aria-disabled") === "true" ||
+            element.classList.contains("disabled")
+          );
+        }
+
+        return Array.from(document.querySelectorAll("button, input[type='submit'], input[type='button'], [role='button']")).some(
+          (element) =>
+            visible(element) &&
+            !disabled(element) &&
+            /^(continue|next)$/i.test(clean(element.textContent || element.getAttribute("value") || element.getAttribute("aria-label")))
+        );
+      },
+      undefined,
+      { timeout: 30_000 }
+    )
+    .then(() => true)
+    .catch(() => false);
+
+  if (!ready) {
+    return { clicked: false, reason: "not-ready-after-upload", candidates };
+  }
+
+  const clicked = await page.evaluate(() => {
+    function clean(value: string | null | undefined) {
+      return (value ?? "").replace(/\s+/g, " ").trim();
+    }
+
+    function visible(element: Element) {
+      const htmlElement = element as HTMLElement;
+      const rect = htmlElement.getBoundingClientRect();
+      const style = window.getComputedStyle(htmlElement);
+      return (
+        !htmlElement.hidden &&
+        !htmlElement.closest("[hidden], [inert], [aria-hidden='true']") &&
+        rect.width > 0 &&
+        rect.height > 0 &&
+        style.display !== "none" &&
+        style.visibility !== "hidden"
+      );
+    }
+
+    function disabled(element: Element) {
+      const htmlElement = element as HTMLButtonElement | HTMLInputElement;
+      return (
+        ("disabled" in htmlElement && Boolean(htmlElement.disabled)) ||
+        element.getAttribute("aria-disabled") === "true" ||
+        element.classList.contains("disabled")
+      );
+    }
+
+    const control = Array.from(document.querySelectorAll("button, input[type='submit'], input[type='button'], [role='button']")).find(
+      (element) =>
+        visible(element) &&
+        !disabled(element) &&
+        /^(continue|next)$/i.test(clean(element.textContent || element.getAttribute("value") || element.getAttribute("aria-label")))
+    );
+
+    if (!(control instanceof HTMLElement)) return false;
+    control.click();
+    return true;
+  });
+
+  if (!clicked) {
+    return { clicked: false, reason: "ready-control-not-clicked", candidates };
+  }
+
   await page.waitForLoadState("domcontentloaded", { timeout: 15_000 }).catch(() => undefined);
   await page.waitForTimeout(1_000);
 
-  return { clicked: true };
+  return { clicked: true, candidates };
 }
 
 async function visibleActionControls(page: Page) {
@@ -143,7 +284,40 @@ export class GenericAdapter implements ApplicationAdapter {
   }
 
   async openApplicationForm(page: Page, context: AdapterContext): Promise<AdapterStepResult> {
-    const result = await navigateToApplicationForm(page);
+    const initialSiteBlock = await detectSiteAccessBlock(page);
+    if (initialSiteBlock) {
+      await auditLog({
+        jobId: context.job.id,
+        applicationRunId: context.runId,
+        action: "automation.pause.site_security_verification",
+        level: "WARN",
+        details: { url: page.url() }
+      });
+
+      return {
+        manualReviewItems: [initialSiteBlock],
+        pauseReason: "site-security-verification"
+      };
+    }
+
+    let result;
+    try {
+      result = await navigateToApplicationForm(page);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      await auditLog({
+        jobId: context.job.id,
+        applicationRunId: context.runId,
+        action: "automation.apply_entry.failed",
+        level: "WARN",
+        details: { message, url: page.url() }
+      });
+
+      return {
+        manualReviewItems: [`Apply/start application control was found but could not be clicked automatically: ${message}`],
+        pauseReason: "apply-entry-click-failed"
+      };
+    }
 
     await auditLog({
       jobId: context.job.id,
@@ -162,6 +336,22 @@ export class GenericAdapter implements ApplicationAdapter {
   async loginOrRegister(page: Page, context: AdapterContext): Promise<AdapterStepResult> {
     const passwordInputs = await page.locator('input[type="password"]').count();
     const bodyText = await page.locator("body").innerText({ timeout: 5_000 }).catch(() => "");
+    const siteAccessBlock = siteAccessBlockReviewItem(bodyText);
+    if (siteAccessBlock) {
+      await auditLog({
+        jobId: context.job.id,
+        applicationRunId: context.runId,
+        action: "automation.pause.site_security_verification",
+        level: "WARN",
+        details: { url: page.url() }
+      });
+
+      return {
+        manualReviewItems: [siteAccessBlock],
+        pauseReason: "site-security-verification"
+      };
+    }
+
     const captchaOrMfa = /\b(captcha|recaptcha|hcaptcha|verification code|mfa|multi-factor|two-factor|2fa)\b/i.test(
       bodyText
     );
@@ -358,7 +548,7 @@ export class GenericAdapter implements ApplicationAdapter {
       manualReviewItems.push("Resume upload field was not confidently detected.");
     } else if (context.dryRun) {
       manualReviewItems.push("Resume upload field detected. Dry run did not upload the file or continue.");
-    } else if (resumeUploaded && advance && !advance.clicked) {
+    } else if (resumeUploaded && advance && !advance.clicked && advance.reason !== "not-found") {
       manualReviewItems.push("Resume was uploaded, but the Continue/Next step did not advance automatically.");
     }
 

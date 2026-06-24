@@ -5,6 +5,7 @@ export type ApplyNavigationResult = {
   label?: string;
   selector?: string;
   href?: string;
+  resolvedHref?: string;
   beforeUrl: string;
   afterUrl?: string;
 };
@@ -39,10 +40,24 @@ export async function navigateToApplicationForm(page: Page): Promise<ApplyNaviga
       const htmlElement = element as HTMLElement;
       const rect = htmlElement.getBoundingClientRect();
       const style = window.getComputedStyle(htmlElement);
-      return rect.width > 0 && rect.height > 0 && style.visibility !== "hidden" && style.display !== "none";
+      return (
+        rect.width > 0 &&
+        rect.height > 0 &&
+        style.visibility !== "hidden" &&
+        style.display !== "none" &&
+        !htmlElement.closest("[hidden], [inert], [aria-hidden='true']")
+      );
     }
 
-    function selectorFor(element: Element) {
+    function disabled(element: Element) {
+      return (
+        element.hasAttribute("disabled") ||
+        element.getAttribute("aria-disabled") === "true" ||
+        element.classList.contains("disabled")
+      );
+    }
+
+    function stableSelectorFor(element: Element) {
       const tagName = element.tagName.toLowerCase();
       const id = element.getAttribute("id");
       if (id) return `#${cssEscape(id)}`;
@@ -52,9 +67,6 @@ export async function navigateToApplicationForm(page: Page): Promise<ApplyNaviga
 
       const name = element.getAttribute("name");
       if (name) return `${tagName}[name="${name.replace(/"/g, '\\"')}"]`;
-
-      const href = element.getAttribute("href");
-      if (href && tagName === "a") return `a[href="${href.replace(/"/g, '\\"')}"]`;
 
       const allOfType = Array.from(document.querySelectorAll(tagName));
       const index = Math.max(0, allOfType.indexOf(element)) + 1;
@@ -76,7 +88,7 @@ export async function navigateToApplicationForm(page: Page): Promise<ApplyNaviga
 
     function score(label: string, href: string) {
       const combined = `${label} ${href}`;
-      if (/\b(search|filter|find jobs|job alert|share|save|subscribe|sign up for alerts)\b/i.test(combined)) {
+      if (/\b(search|filter|find jobs|job alert|share|save|subscribe|sign up for alerts|refer)\b/i.test(combined)) {
         return 0;
       }
 
@@ -99,32 +111,70 @@ export async function navigateToApplicationForm(page: Page): Promise<ApplyNaviga
       return 0;
     }
 
-    return Array.from(document.querySelectorAll("a, button, [role='button'], input[type='button'], input[type='submit']"))
+    const candidates = Array.from(
+      document.querySelectorAll("a, button, [role='button'], input[type='button'], input[type='submit']")
+    )
       .filter(visible)
+      .filter((element) => !disabled(element))
       .map((element) => {
         const label = labelFor(element);
         const href = element.getAttribute("href") || "";
+        const resolvedHref =
+          element instanceof HTMLAnchorElement && href && !/^(javascript:|mailto:|tel:|#)/i.test(href)
+            ? element.href
+            : "";
         return {
           label,
           href,
-          selector: selectorFor(element),
+          resolvedHref,
+          selector: stableSelectorFor(element),
+          element,
           score: score(label, href)
         };
       })
       .filter((item) => item.score > 0)
-      .sort((a, b) => b.score - a.score)[0];
+      .sort((a, b) => b.score - a.score);
+
+    const selected = candidates[0];
+    if (!selected) return undefined;
+
+    const marker = `job-apply-pilot-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    selected.element.setAttribute("data-job-apply-pilot-target", marker);
+
+    return {
+      label: selected.label,
+      href: selected.href,
+      resolvedHref: selected.resolvedHref,
+      selector: `[data-job-apply-pilot-target="${marker}"]`,
+      fallbackSelector: selected.selector,
+      score: selected.score
+    };
   });
 
   if (!candidate) {
     return { clicked: false, beforeUrl };
   }
 
-  if (candidate.href && /^https?:\/\//i.test(candidate.href)) {
-    await page.goto(candidate.href, { waitUntil: "domcontentloaded", timeout: 60_000 });
+  if (candidate.resolvedHref && /^https?:\/\//i.test(candidate.resolvedHref)) {
+    await page.goto(candidate.resolvedHref, { waitUntil: "domcontentloaded", timeout: 60_000 });
   } else {
     const locator = page.locator(candidate.selector).first();
     await locator.scrollIntoViewIfNeeded().catch(() => undefined);
-    await locator.click({ timeout: 10_000 });
+    try {
+      await locator.click({ timeout: 10_000 });
+    } catch (error) {
+      const clicked = await page.evaluate((selector) => {
+        const element = document.querySelector(selector);
+        if (!(element instanceof HTMLElement)) return false;
+        element.click();
+        return true;
+      }, candidate.selector);
+
+      if (!clicked) {
+        throw error;
+      }
+    }
+
     await page.waitForLoadState("domcontentloaded", { timeout: 15_000 }).catch(() => undefined);
   }
 
@@ -135,6 +185,7 @@ export async function navigateToApplicationForm(page: Page): Promise<ApplyNaviga
     label: candidate.label,
     selector: candidate.selector,
     href: candidate.href,
+    resolvedHref: candidate.resolvedHref,
     beforeUrl,
     afterUrl: page.url()
   };

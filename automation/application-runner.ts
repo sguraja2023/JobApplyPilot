@@ -83,6 +83,28 @@ export async function startApplicationAutomation(jobId: string, options: StartAp
 
     const openFormResult = await adapter.openApplicationForm(page, context);
     const afterApplyScreenshot = await saveStepScreenshot(page, job.id, "after-apply-entry");
+    if (openFormResult.pauseReason) {
+      const updatedRun = await prisma.applicationRun.update({
+        where: { id: run.id },
+        data: {
+          status: "WAITING_FOR_MANUAL_INPUT",
+          screenshotPath: afterApplyScreenshot,
+          finalUrl: page.url(),
+          manualReviewJson: JSON.stringify(openFormResult.manualReviewItems, null, 2)
+        }
+      });
+      await prisma.job.update({
+        where: { id: jobId },
+        data: { status: "WAITING_FOR_MANUAL_INPUT" }
+      });
+      if (dryRun) {
+        await closePersistentBrowserContext();
+      }
+      return {
+        ...updatedRun,
+        screenshotUrl: toGeneratedFileUrl(afterApplyScreenshot)
+      };
+    }
 
     const loginResult = await adapter.loginOrRegister(page, context);
     if (loginResult.pauseReason) {
